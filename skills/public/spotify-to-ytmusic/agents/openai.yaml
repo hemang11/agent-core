@@ -1,0 +1,4 @@
+interface:
+  display_name: "Spotify to YouTube Music"
+  short_description: "Move Spotify music into YT Music"
+  default_prompt: "Use $spotify-to-ytmusic to migrate Spotify playlists or liked songs into YouTube Music."
