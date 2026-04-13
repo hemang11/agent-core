@@ -35,6 +35,10 @@ OPENAI_TRANSCRIPTIONS_URL = os.environ.get(
     "OPENAI_TRANSCRIPTIONS_URL",
     "https://api.openai.com/v1/audio/transcriptions",
 )
+HOSTED_TRANSCRIPT_URL = os.environ.get(
+    "YOUTUBE_TRANSCRIPT_HOSTED_URL",
+    "https://transcript-api.com/web/transcript",
+)
 MAX_OPENAI_UPLOAD_BYTES = 24 * 1024 * 1024
 
 
@@ -111,9 +115,7 @@ class YouTubeHttpClient:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Generate a transcript from a YouTube video. "
-            "Prefers YouTube captions first and only falls back to audio transcription "
-            "when captions are unavailable."
+            "Generate a transcript from a YouTube video using a hosted transcript provider."
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
@@ -133,51 +135,14 @@ def parse_args() -> argparse.Namespace:
         help="Preferred caption language code such as en, en-US, or hi.",
     )
     parser.add_argument(
-        "--translate-to",
-        help=(
-            "Translate the selected YouTube caption track to this language code when "
-            "YouTube exposes a translatable track."
-        ),
-    )
-    parser.add_argument(
         "--timestamps",
         action="store_true",
         help="Include timestamps in txt output. Ignored for json because timestamps are always included.",
     )
     parser.add_argument(
-        "--manual-only",
-        action="store_true",
-        help="Reject YouTube auto-generated captions.",
-    )
-    parser.add_argument(
-        "--list-tracks",
-        action="store_true",
-        help="Print available caption tracks as JSON and exit.",
-    )
-    parser.add_argument(
-        "--fallback",
-        choices=("none", "openai"),
-        default="none",
-        help="Fallback path when no usable YouTube captions exist.",
-    )
-    parser.add_argument(
-        "--fallback-model",
-        default=DEFAULT_OPENAI_MODEL,
-        help="Model used with the OpenAI transcription fallback.",
-    )
-    parser.add_argument(
-        "--chunk-seconds",
-        type=int,
-        default=900,
-        help=(
-            "Chunk length for oversized fallback audio when ffmpeg is available. "
-            "Ignored on the captions path."
-        ),
-    )
-    parser.add_argument(
         "--verbose",
         action="store_true",
-        help="Print selection and fallback details to stderr.",
+        help="Print provider details to stderr.",
     )
     return parser.parse_args()
 
@@ -188,110 +153,22 @@ def main() -> int:
     video_ref = f"https://www.youtube.com/watch?v={video_id}"
 
     try:
-        caption_error: TranscriptError | None = None
-        caption_tracks: list[CaptionTrack] = []
-        try:
-            caption_tracks = fetch_caption_tracks(video_id)
-        except TranscriptError as exc:
-            caption_error = exc
-
-        if args.list_tracks:
-            if caption_error:
-                raise caption_error
-            payload = [track_to_dict(track) for track in caption_tracks]
-            write_output(json.dumps(payload, indent=2, ensure_ascii=False), args.output)
-            return 0
-
-        track = choose_caption_track(
-            caption_tracks,
-            preferred_language=args.language,
-            manual_only=args.manual_only,
-        )
-
-        if track:
-            try:
-                if args.verbose:
-                    print(
-                        f"Using YouTube captions: {track.language_code} "
-                        f"({'auto' if track.is_generated else 'manual'})",
-                        file=sys.stderr,
-                    )
-                segments = fetch_caption_segments(track, translate_to=args.translate_to)
-                rendered = render_transcript(
-                    segments=segments,
-                    output_format=args.format,
-                    timestamps=args.timestamps,
-                    metadata={
-                        "video_id": video_id,
-                        "video_url": video_ref,
-                        "source": "youtube_captions",
-                        "language_code": track.language_code,
-                        "track_name": track.name,
-                        "is_generated": track.is_generated,
-                        "translated_to": args.translate_to,
-                    },
-                )
-                write_output(rendered, args.output)
-                return 0
-            except TranscriptError as exc:
-                caption_error = exc
-
-        if args.fallback != "openai":
-            if caption_error:
-                raise caption_error
-            if args.language:
-                raise TranscriptError(
-                    f"No caption track matched language {args.language}. "
-                    "Re-run with --list-tracks or remove --language."
-                )
-            raise TranscriptError(
-                "No usable YouTube captions were found. Re-run with --fallback openai "
-                "if you want an audio transcription fallback."
-            )
-
-        if args.translate_to:
-            raise TranscriptError(
-                "--translate-to is only supported on the YouTube captions path. "
-                "Remove it or use captions when available."
-            )
-
         if args.verbose:
-            if caption_error:
-                print(
-                    f"Caption path unavailable: {caption_error} "
-                    "Falling back to OpenAI transcription.",
-                    file=sys.stderr,
-                )
-            else:
-                print("No captions found. Falling back to OpenAI transcription.", file=sys.stderr)
-
-        transcript_text = transcribe_with_openai_fallback(
+            print(
+                "Fetching transcript from hosted provider "
+                f"{urllib.parse.urlparse(HOSTED_TRANSCRIPT_URL).netloc}.",
+                file=sys.stderr,
+            )
+        segments, metadata = fetch_hosted_transcript(
             video_ref=video_ref,
-            language=args.language,
-            model=args.fallback_model,
-            chunk_seconds=args.chunk_seconds,
-            verbose=args.verbose,
+            preferred_language=args.language,
         )
-        if args.format == "srt" or args.timestamps:
-            raise TranscriptError(
-                "Timestamped output is not supported with --fallback openai in this script. "
-                "Use plain txt/json output or rely on YouTube captions when timestamps are required."
-            )
-        if args.format == "json":
-            rendered = json.dumps(
-                {
-                    "video_id": video_id,
-                    "video_url": video_ref,
-                    "source": "openai_audio_fallback",
-                    "language_code": args.language,
-                    "timing_available": False,
-                    "text": transcript_text,
-                },
-                indent=2,
-                ensure_ascii=False,
-            )
-        else:
-            rendered = transcript_text
+        rendered = render_transcript(
+            segments=segments,
+            output_format=args.format,
+            timestamps=args.timestamps,
+            metadata=metadata,
+        )
         write_output(rendered, args.output)
         return 0
     except TranscriptError as exc:
@@ -339,6 +216,11 @@ def extract_video_id(raw: str) -> str:
 def validate_video_id(video_id: str) -> None:
     if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
         raise TranscriptError(f"Invalid YouTube video ID: {video_id}")
+
+
+def is_youtube_access_block(error: TranscriptError) -> bool:
+    message = str(error).lower()
+    return "http 429" in message or "bot challenge" in message or "bot check" in message
 
 
 def fetch_caption_tracks(video_id: str) -> list[CaptionTrack]:
@@ -532,6 +414,98 @@ def fetch_url_text(url: str) -> str:
         raise TranscriptError(f"HTTP {exc.code} while requesting {url}") from exc
     except urllib.error.URLError as exc:
         raise TranscriptError(f"Network error while requesting {url}: {exc.reason}") from exc
+
+
+def fetch_hosted_transcript(
+    video_ref: str,
+    preferred_language: str | None,
+) -> tuple[list[Segment], dict]:
+    query = urllib.parse.urlencode({"video_url": video_ref})
+    url = f"{HOSTED_TRANSCRIPT_URL}?{query}"
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "application/json",
+            "Accept-Language": "en-US,en;q=0.9",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=DEFAULT_TIMEOUT_SECONDS) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace").strip()
+        if not detail:
+            detail = f"HTTP {exc.code}"
+        raise TranscriptError(f"Hosted transcript fallback failed: {detail}") from exc
+    except urllib.error.URLError as exc:
+        raise TranscriptError(
+            f"Hosted transcript fallback network error: {exc.reason}"
+        ) from exc
+    except json.JSONDecodeError as exc:
+        raise TranscriptError("Hosted transcript fallback returned invalid JSON.") from exc
+
+    transcript = payload.get("transcript")
+    segments = parse_hosted_segments(transcript)
+
+    hosted_language = normalize_language(payload.get("language"))
+    preferred = normalize_language(preferred_language)
+    if preferred and hosted_language and language_score(hosted_language, preferred) < 0:
+        raise TranscriptError(
+            f"Hosted transcript fallback returned language {hosted_language}, "
+            f"not {preferred}."
+        )
+
+    metadata = payload.get("metadata") or {}
+    return (
+        segments,
+        {
+            "video_id": payload.get("video_id") or extract_video_id(video_ref),
+            "video_url": video_ref,
+            "source": "hosted_transcript_fallback",
+            "language_code": payload.get("language"),
+            "track_name": "Hosted transcript fallback",
+            "provider": urllib.parse.urlparse(HOSTED_TRANSCRIPT_URL).netloc,
+            "title": metadata.get("title"),
+            "author_name": metadata.get("author_name"),
+            "author_url": metadata.get("author_url"),
+            "thumbnail_url": metadata.get("thumbnail_url"),
+        },
+    )
+
+
+def parse_hosted_segments(payload: object) -> list[Segment]:
+    if isinstance(payload, str):
+        text = normalize_text(unescape(payload))
+        if not text:
+            raise TranscriptError("Hosted transcript fallback returned an empty transcript.")
+        return [Segment(start_ms=0, duration_ms=0, text=text)]
+
+    if not isinstance(payload, list):
+        raise TranscriptError("Hosted transcript fallback returned an unexpected payload.")
+
+    segments: list[Segment] = []
+    last_text = None
+    for row in payload:
+        if not isinstance(row, dict):
+            continue
+        text = normalize_text(unescape(str(row.get("text") or "")))
+        if not text or text == last_text:
+            continue
+        last_text = text
+        start_seconds = float(row.get("start") or 0)
+        duration_seconds = float(row.get("duration") or 0)
+        segments.append(
+            Segment(
+                start_ms=int(start_seconds * 1000),
+                duration_ms=int(duration_seconds * 1000),
+                text=text,
+            )
+        )
+
+    if not segments:
+        raise TranscriptError("Hosted transcript fallback returned no transcript text.")
+    return segments
 
 
 def with_query_override(url: str, updates: dict[str, str]) -> str:
