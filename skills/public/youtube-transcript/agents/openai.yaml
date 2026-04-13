@@ -1,0 +1,4 @@
+interface:
+  display_name: "YouTube Transcript"
+  short_description: "Extract YouTube captions or transcripts"
+  default_prompt: "Use $youtube-transcript to generate a transcript from a YouTube video while minimizing token usage."
